@@ -349,6 +349,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         message.value = "No SMS app found on this phone to open."
     }
 
+    /** Shown in a confirmation dialog before starting a new reminder round. */
+    val roundPlan = MutableStateFlow<Repository.RoundPlan?>(null)
+
+    fun askNewRound() {
+        val c = cycle.value ?: return
+        viewModelScope.launch {
+            val plan = repo.planNewRound(c.id)
+            if (plan.total == 0) message.value = "Everyone in this list has filed (or has no mobile) – nobody to remind."
+            else roundPlan.value = plan
+        }
+    }
+
+    fun confirmNewRound() {
+        val c = cycle.value ?: return
+        roundPlan.value = null
+        viewModelScope.launch {
+            val r = repo.startNewRound(c.id)
+            message.value = "Reminder round started: ${r.pending} waiting go first, then ${r.again} again – ${r.total} in total."
+        }
+    }
+
     fun retryFailed() {
         val c = cycle.value ?: return
         viewModelScope.launch { repo.retryAllFailed(c.id); message.value = "Failed reminders moved back to the queue." }

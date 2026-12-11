@@ -200,6 +200,39 @@ class Repository(private val db: AppDb, val settings: Settings) {
         dealers.update(d.copy(status = SmsStatus.QUEUED, attempts = 0, lastError = null, updatedAt = System.currentTimeMillis()))
     }
 
+    // ---------------------------------------------------------------- reminder rounds (no new sheet)
+
+    /** [pending] = still waiting in the queue (sent first), [again] = already reminded, queued once more. */
+    data class RoundPlan(val pending: Int, val again: Int) {
+        val total get() = pending + again
+    }
+
+    private fun canRemind(d: Dealer) = !d.filed && d.phone != null
+
+    suspend fun planNewRound(cycleId: Long): RoundPlan {
+        val list = dealers.forCycle(cycleId).filter(::canRemind)
+        return RoundPlan(
+            pending = list.count { it.status == SmsStatus.QUEUED },
+            again = list.count { it.status in messagedStatuses },
+        )
+    }
+
+    /**
+     * Queue another reminder for every dealer in the current list who still hasn't filed, without
+     * importing a new sheet. Dealers already waiting are marked carried-over so they go first.
+     */
+    suspend fun startNewRound(cycleId: Long): RoundPlan = db.withTransaction {
+        val now = System.currentTimeMillis()
+        val list = dealers.forCycle(cycleId).filter(::canRemind)
+        val pending = list.filter { it.status == SmsStatus.QUEUED }
+        val again = list.filter { it.status in messagedStatuses }
+        dealers.updateAll(
+            pending.map { it.copy(carryOver = true, updatedAt = now) } +
+                again.map { it.copy(status = SmsStatus.QUEUED, carryOver = false, attempts = 0, lastError = null, updatedAt = now) }
+        )
+        RoundPlan(pending.size, again.size)
+    }
+
     suspend fun retryAllFailed(cycleId: Long) {
         val failed = dealers.forCycle(cycleId).filter { it.status == SmsStatus.FAILED && it.phone != null && !it.filed }
         dealers.updateAll(failed.map { it.copy(status = SmsStatus.QUEUED, attempts = 0, lastError = null, updatedAt = System.currentTimeMillis()) })

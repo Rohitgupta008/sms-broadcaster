@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -95,6 +96,31 @@ fun DashboardScreen(vm: MainViewModel) {
     vm.settingsTick.collectAsStateWithLifecycle().value // refresh texts when settings change
 
     val snackbar = remember { SnackbarHostState() }
+    val roundPlan by vm.roundPlan.collectAsStateWithLifecycle()
+    roundPlan?.let { plan ->
+        val perDay = quota.limit.coerceAtLeast(1)
+        val firstDay = quota.remaining
+        val days = if (plan.total <= firstDay) 1 else 1 + (plan.total - firstDay + perDay - 1) / perDay
+        AlertDialog(
+            onDismissRequest = { vm.roundPlan.value = null },
+            title = { Text("Remind all not filed again?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Every dealer in the current list who still hasn't filed gets another reminder:")
+                    Text("• ${plan.pending} already waiting in the queue – sent first")
+                    Text("• ${plan.again} already reminded – queued again")
+                    Text("Total ${plan.total} SMS, about $days day(s) at ${quota.limit} per day.", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Dealers marked filed or without a mobile are skipped. If you have a newer Excel sheet, " +
+                            "import it first so dealers who filed since are not reminded.",
+                        style = MaterialTheme.typography.bodySmall, color = StatusColors.muted,
+                    )
+                }
+            },
+            confirmButton = { Button(onClick = vm::confirmNewRound) { Text("Queue ${plan.total}") } },
+            dismissButton = { TextButton(onClick = { vm.roundPlan.value = null }) { Text("Cancel") } },
+        )
+    }
     LaunchedEffect(msg) { msg?.let { snackbar.showSnackbar(it); vm.message.value = null } }
 
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::readFile) }
@@ -137,6 +163,9 @@ fun DashboardScreen(vm: MainViewModel) {
                             DropdownMenuItem(text = { Text("Export report (CSV)") }, enabled = cycle != null, onClick = {
                                 menu = false
                                 exportFile.launch("GST_Reminder_${cycle?.period ?: ""}.csv")
+                            })
+                            DropdownMenuItem(text = { Text("Remind all not filed again") }, enabled = cycle != null, onClick = {
+                                menu = false; vm.askNewRound()
                             })
                             DropdownMenuItem(text = { Text("Retry all failed") }, enabled = stats.failed > 0, onClick = {
                                 menu = false; vm.retryFailed()
@@ -371,6 +400,12 @@ private fun SummaryCard(
                             else -> "Send now (${minOf(s.queued, quota.remaining)} today)"
                         }
                     )
+                }
+                // Start another reminder round from the current list, without importing a new sheet.
+                if (s.notFiled > 0) {
+                    OutlinedButton(onClick = vm::askNewRound, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                        Text("Remind all not filed again")
+                    }
                 }
             }
         }
