@@ -21,6 +21,8 @@ SMS limit (default 100) and carries the rest over to the next day automatically.
 - **Updated list mid-month**: re-importing the same period offers *Update statuses only* or a
   *New reminder round* (remind everyone still not filed again). Either way, dealers still waiting from
   before go to the **top of the queue** and those who filed are removed.
+- **Remind again without a new sheet**: *Remind all not filed again* (home screen or ⋮ menu) queues
+  another reminder for everyone in the current list who hasn't filed; dealers still waiting go first.
 - **Dual SIM**: optionally use both SIM cards, each with its own daily limit (Settings → SIM cards).
   The app sends from the SIM with more SMS left; in one-tap mode it tells you which SIM to pick.
 - **Dealer page**: shows the message and history, with buttons to send or resend, call, mark as filed or edit the mobile number.
