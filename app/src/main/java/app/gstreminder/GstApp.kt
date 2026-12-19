@@ -6,6 +6,7 @@ import app.gstreminder.data.AppDb
 import app.gstreminder.data.Repository
 import app.gstreminder.data.Settings
 import app.gstreminder.work.Scheduler
+import app.gstreminder.work.Watchdog
 
 class GstApp : Application() {
     val repository: Repository by lazy { Repository(AppDb.create(this), Settings(this)) }
@@ -13,6 +14,7 @@ class GstApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Scheduler.scheduleDaily(this, repository.settings, replace = false)
+        if (BuildConfig.AUTO_SMS) Watchdog.schedule(this)
     }
 }
 

@@ -52,6 +52,8 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
         if (!SmsSender.hasPermission(ctx)) {
             settings.lastRun = "$label $time: SMS permission not granted. Open the app and tap Send."
+            settings.batchActive = false
+            Notifier.alert(ctx, "Reminders not sent", "SMS permission is missing. Open GST Reminder and tap Send now.", problem = true)
             return Result.success()
         }
         val hour = LocalTime.now().hour
@@ -63,11 +65,23 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val needsSimLookup = settings.dualSim || settings.simSlot >= 0
         if (needsSimLookup && !SmsSender.hasPhonePermission(ctx)) {
             settings.lastRun = "$label $time: phone permission needed to choose the SIM card. Open the app and tap Send."
+            settings.batchActive = false
+            Notifier.alert(ctx, "Reminders not sent", "Phone permission is needed to pick the SIM card. Open GST Reminder and tap Send now.", problem = true)
             return Result.success()
         }
         val limitText = if (settings.dualSim) "daily limits of both SIMs reached" else "daily limit of ${settings.dailyLimit} reached"
 
         val startedAt = System.currentTimeMillis()
+        val singleSend = onlyId >= 0
+        // Foreground = a visible "Sending…" notification; the phone then lets the job run until done.
+        // Starting it can be refused when the app is in the background (Android 12+): then fall back
+        // to normal background work, which is cut off after ~10 minutes and continued in a new run.
+        val foreground = !singleSend && runCatching { setForeground(Notifier.foregroundInfo(ctx, 0, null)) }.isSuccess
+        if (!singleSend) {
+            settings.batchActive = true
+            settings.batchManual = manual
+            settings.heartbeat = System.currentTimeMillis()
+        }
         var sent = 0
         var failed = 0
         var consecutiveFailures = 0
@@ -96,6 +110,8 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             )
             repo.usage.add(repo.today(), slot, msg.info.segments)
             setProgress(workDataOf(KEY_SENT to sent, KEY_CURRENT to dealer.name))
+            if (!singleSend) settings.heartbeat = System.currentTimeMillis()
+            if (foreground) runCatching { setForeground(Notifier.foregroundInfo(ctx, sent, dealer.name)) }
 
             try {
                 SmsSender.send(ctx, dealer.id, dealer.phone, msg.text, subscriptionId)
@@ -127,7 +143,7 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 }
             }
 
-            if (System.currentTimeMillis() - startedAt > MAX_RUN_MS) {
+            if (!foreground && System.currentTimeMillis() - startedAt > MAX_RUN_MS) {
                 // WorkManager stops workers after ~10 minutes: continue in a fresh run.
                 enqueueContinuation(ctx, manual)
                 stopReason = "continuing…"
@@ -144,7 +160,28 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             if (queuedLeft > 0 && stopReason?.startsWith("continuing") != true) append(". $queuedLeft queued for next run.")
         }
         if (sent + failed > 0 || stopReason != null) settings.lastRun = summary
+        val continuing = stopReason?.startsWith("continuing") == true
+        if (!singleSend && !continuing) {
+            settings.batchActive = false
+            settings.resumeCount = 0
+            notifyEnd(ctx, sent, failed, stopReason, queuedLeft, limitText)
+        }
         return Result.success()
+    }
+
+    /** Tell the user how the batch ended – especially when it stopped before the queue/limit was done. */
+    private fun notifyEnd(ctx: Context, sent: Int, failed: Int, stopReason: String?, queuedLeft: Int, limitText: String) {
+        val counts = "Sent $sent" + (if (failed > 0) ", failed $failed" else "") + "."
+        when {
+            sent + failed == 0 && stopReason == null -> {} // nothing was waiting
+            stopReason == null && queuedLeft == 0 ->
+                Notifier.alert(ctx, "All reminders sent", "$counts Nothing left in the queue.", problem = false)
+            stopReason == null -> {} // nothing more could be sent right now (e.g. only single sends left)
+            stopReason == limitText ->
+                Notifier.alert(ctx, "Today's SMS limit reached", "$counts $queuedLeft queued – they go out tomorrow.", problem = false)
+            else ->
+                Notifier.alert(ctx, "Sending stopped", "$counts Reason: $stopReason $queuedLeft still queued. Open the app to send again.", problem = true)
+        }
     }
 
     private suspend fun awaitResult(repo: Repository, id: Long): app.gstreminder.data.Dealer? {
@@ -193,7 +230,16 @@ object Scheduler {
         )
     }
 
+    /** Restart an interrupted batch, replacing any stuck run. */
+    fun resume(context: Context, manual: Boolean) {
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            SendWorker.WORK_SEND, ExistingWorkPolicy.REPLACE,
+            OneTimeWorkRequestBuilder<SendWorker>().setInputData(workDataOf(SendWorker.KEY_MANUAL to manual)).build(),
+        )
+    }
+
     fun stop(context: Context) {
+        context.repo.settings.batchActive = false // stopped on purpose: the watchdog must not restart it
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(SendWorker.WORK_SEND)
         wm.cancelUniqueWork(SendWorker.WORK_CONTINUE)
@@ -228,5 +274,55 @@ object Scheduler {
         val at = LocalTime.of(settings.sendAtMinutes / 60, settings.sendAtMinutes % 60)
         val day = if (now.toLocalTime().isBefore(at)) "today" else "tomorrow"
         return "Next auto-send: $day ${at.format(DateTimeFormatter.ofPattern("hh:mm a"))}"
+    }
+}
+
+/**
+ * Restarts a batch the phone killed in the background (stale heartbeat), and tells the user.
+ * Runs every 15 minutes and whenever the app is opened.
+ */
+class WatchdogWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        Watchdog.check(applicationContext)
+        return Result.success()
+    }
+}
+
+object Watchdog {
+    /** No heartbeat for this long while a batch is active = the sending job was killed. */
+    private const val STALE_MS = 4 * 60 * 1000L
+    private const val MAX_RESUMES = 3
+    private const val WORK_WATCHDOG = "watchdog"
+
+    fun schedule(context: Context) {
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            WORK_WATCHDOG, ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<WatchdogWorker>(15, TimeUnit.MINUTES).build(),
+        )
+    }
+
+    fun check(context: Context) {
+        val s = context.repo.settings
+        if (!s.batchActive || System.currentTimeMillis() - s.heartbeat < STALE_MS) return
+        if (s.resumeCount >= MAX_RESUMES) {
+            s.batchActive = false
+            s.resumeCount = 0
+            s.lastRun = "Sending kept stopping in the background – allow background running in Settings, then tap Send now."
+            Notifier.alert(
+                context, "Sending keeps stopping",
+                "Your phone keeps stopping GST Reminder in the background. Open the app → Settings → Background sending → Allow, " +
+                    "then tap Send now.",
+                problem = true,
+            )
+            return
+        }
+        s.resumeCount = s.resumeCount + 1
+        s.heartbeat = System.currentTimeMillis() // don't restart twice
+        Scheduler.resume(context, s.batchManual)
+        Notifier.alert(
+            context, "Sending was interrupted",
+            "The phone stopped sending in the background. Restarted automatically (${s.resumeCount}/$MAX_RESUMES).",
+            problem = true,
+        )
     }
 }

@@ -21,6 +21,7 @@ import app.gstreminder.repo
 import app.gstreminder.sms.SmsSender
 import app.gstreminder.work.Scheduler
 import app.gstreminder.work.SendWorker
+import app.gstreminder.work.Watchdog
 import app.gstreminder.core.XlsxReader
 import app.gstreminder.core.PhoneNormalizer
 import app.gstreminder.update.UpdateInfo
@@ -59,8 +60,8 @@ data class ImportPreview(
     val isUpdateOfActive: Boolean,
     /** Counts for re-importing into the current list (same period). */
     val plan: Repository.UpdatePlan? = null,
-    /** Queue everyone still not filed again (new reminder round) instead of only updating statuses. */
-    val newRound: Boolean = false,
+    /** How to import into the current list (same period only). */
+    val mode: Repository.ImportMode = Repository.ImportMode.UPDATE,
 )
 
 data class SimQuota(val slot: Int, val label: String, val used: Int, val limit: Int) {
@@ -140,6 +141,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         if (BuildConfig.SELF_UPDATE) viewModelScope.launch { Updater.check() }
+        if (BuildConfig.AUTO_SMS) Watchdog.check(getApplication<Application>())
     }
 
     fun checkForUpdate() = viewModelScope.launch {
@@ -193,9 +195,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val period = (parsed.period ?: YearMonth.now().minusMonths(1)).let { PeriodExtractor.format(it) }
                 val active = cycle.value
                 val isUpdate = active != null && active.period.equals(period, true)
+                val plan = withContext(Dispatchers.IO) { repo.planUpdate(parsed) }
                 importPreview.value = ImportPreview(
-                    name, parsed, period, isUpdate,
-                    plan = withContext(Dispatchers.IO) { repo.planUpdate(parsed) },
+                    name, parsed, period, isUpdate, plan = plan,
+                    // A sheet with mostly different dealers is a new list: suggest replacing the old one.
+                    mode = if (plan?.looksLikeDifferentList == true) Repository.ImportMode.REPLACE else Repository.ImportMode.UPDATE,
                 )
                 screen.value = Screen.Import
             } catch (e: ImportException) {
@@ -214,16 +218,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         importPreview.value = p.copy(period = text, isUpdateOfActive = active != null && active.period.equals(text.trim(), true))
     }
 
-    fun setNewRound(newRound: Boolean) {
-        importPreview.value = importPreview.value?.copy(newRound = newRound)
+    fun setImportMode(mode: Repository.ImportMode) {
+        importPreview.value = importPreview.value?.copy(mode = mode)
     }
 
     fun confirmImport() {
         val p = importPreview.value ?: return
         val period = PeriodExtractor.parse(p.period)?.let { PeriodExtractor.format(it) } ?: p.period.trim()
         viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) { repo.import(p.parsed, period, p.fileName, p.isUpdateOfActive && p.newRound) }
-            message.value = if (r.updated) {
+            val mode = if (p.isUpdateOfActive) p.mode else Repository.ImportMode.UPDATE
+            if (mode == Repository.ImportMode.REPLACE) Scheduler.stop(getApplication())
+            val r = withContext(Dispatchers.IO) { repo.import(p.parsed, period, p.fileName, mode) }
+            message.value = if (mode == Repository.ImportMode.REPLACE) {
+                "Replaced the list: ${r.newlyQueued} reminders queued for $period."
+            } else if (r.updated) {
                 listOfNotNull(
                     "Updated $period:",
                     "${r.carriedOver} still pending (sent first)",
@@ -347,6 +355,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun oneTapCannotOpen() {
         oneTap.value = null
         message.value = "No SMS app found on this phone to open."
+    }
+
+    // ------------------------------------------------------------ clear list
+
+    val confirmClear = MutableStateFlow(false)
+
+    fun clearList() {
+        val c = cycle.value ?: return
+        confirmClear.value = false
+        Scheduler.stop(getApplication())
+        oneTap.value = null
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.deleteCycle(c.id) }
+            message.value = "List cleared. Import a new Excel sheet to start again."
+        }
     }
 
     /** Shown in a confirmation dialog before starting a new reminder round. */

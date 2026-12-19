@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,6 +71,10 @@ import app.gstreminder.data.SendMode
 import app.gstreminder.data.SmsStatus
 import app.gstreminder.sms.SmsSender
 import app.gstreminder.work.Scheduler
+import app.gstreminder.work.Notifier
+import app.gstreminder.work.Background
+import app.gstreminder.BuildConfig
+import android.os.Build
 
 private enum class Filter(val label: String, val test: (Dealer) -> Boolean) {
     ALL("All", { true }),
@@ -97,6 +102,23 @@ fun DashboardScreen(vm: MainViewModel) {
 
     val snackbar = remember { SnackbarHostState() }
     val roundPlan by vm.roundPlan.collectAsStateWithLifecycle()
+    val confirmClear by vm.confirmClear.collectAsStateWithLifecycle()
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { vm.confirmClear.value = false },
+            title = { Text("Clear the current list?") },
+            text = {
+                Text(
+                    "Deletes all ${stats.total} dealers of ${cycle?.period ?: "this list"} and their SMS history from the app. " +
+                        "Sending stops. Today's SMS count is kept. Tip: use ⋮ → Export report first if you want a copy."
+                )
+            },
+            confirmButton = {
+                Button(onClick = vm::clearList, colors = ButtonDefaults.buttonColors(containerColor = StatusColors.bad)) { Text("Clear list") }
+            },
+            dismissButton = { TextButton(onClick = { vm.confirmClear.value = false }) { Text("Cancel") } },
+        )
+    }
     roundPlan?.let { plan ->
         val perDay = quota.limit.coerceAtLeast(1)
         val firstDay = quota.remaining
@@ -130,13 +152,17 @@ fun DashboardScreen(vm: MainViewModel) {
     // Automatic sending needs SMS permission, plus phone permission when a specific SIM is used.
     val needsSim = vm.settings.dualSim || vm.settings.simSlot >= 0
     val sendPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        if (result.values.all { it }) vm.sendNow()
+        // Notifications are optional; SMS (and phone, for a specific SIM) are required.
+        val ok = SmsSender.hasPermission(ctx) && (!needsSim || SmsSender.hasPhonePermission(ctx))
+        if (ok) vm.sendNow()
         else vm.message.value = "SMS" + (if (needsSim) " and phone" else "") + " permission is needed to send reminders."
     }
     fun onSend() {
         val missing = buildList {
             if (!SmsSender.hasPermission(ctx)) add(Manifest.permission.SEND_SMS)
             if (needsSim && !SmsSender.hasPhonePermission(ctx)) add(Manifest.permission.READ_PHONE_STATE)
+            // Ask once for notifications so the app can say when sending stops.
+            if (Build.VERSION.SDK_INT >= 33 && !Notifier.canNotify(ctx)) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         when {
             vm.settings.sendMode == SendMode.ONE_TAP -> vm.startOneTap()
@@ -169,6 +195,9 @@ fun DashboardScreen(vm: MainViewModel) {
                             })
                             DropdownMenuItem(text = { Text("Retry all failed") }, enabled = stats.failed > 0, onClick = {
                                 menu = false; vm.retryFailed()
+                            })
+                            DropdownMenuItem(text = { Text("Clear current list…") }, enabled = cycle != null, onClick = {
+                                menu = false; vm.confirmClear.value = true
                             })
                         }
                     }
@@ -380,6 +409,17 @@ private fun SummaryCard(
             Text(Scheduler.nextAutoRunText(vm.settings), style = MaterialTheme.typography.bodySmall, color = StatusColors.muted)
             vm.settings.lastRun.takeIf { it.isNotBlank() }?.let {
                 Text("Last run – $it", style = MaterialTheme.typography.bodySmall, color = StatusColors.muted)
+            }
+            // Phones stop background sending when battery optimisation is on: offer to switch it off.
+            val ctx = LocalContext.current
+            if (BuildConfig.AUTO_SMS && vm.settings.sendMode == SendMode.AUTO && !Background.isUnrestricted(ctx)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "⚠ The phone may stop sending in the background.",
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = StatusColors.warn,
+                    )
+                    TextButton(onClick = { Background.requestUnrestricted(ctx) }) { Text("Allow") }
+                }
             }
             Spacer(Modifier.height(12.dp))
             if (sending.first) {
