@@ -105,7 +105,7 @@ class Settings(context: Context) {
         get() = prefs.getInt("resumeCount", 0)
         set(v) = prefs.edit().putInt("resumeCount", v).apply()
 
-, shown on the dashboard. */
+    /** Human readable result of the last batch, shown on the dashboard. */
     var lastRun: String
         get() = prefs.getString("lastRun", null) ?: ""
         set(v) = prefs.edit().putString("lastRun", v).apply()
