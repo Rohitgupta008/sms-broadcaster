@@ -85,6 +85,26 @@ class Settings(context: Context) {
     /** Which physical SIM to send from for a usage slot (-1 = default SMS SIM). */
     fun sendSlot(slot: Int): Int = if (dualSim) slot else simSlot
 
+    // ------------------------------------------------------------ batch watchdog
+    // While a batch is sending, the worker writes a heartbeat. If the phone kills it, the heartbeat
+    // goes stale and the watchdog restarts sending (and tells the user).
+
+    var batchActive: Boolean
+        get() = prefs.getBoolean("batchActive", false)
+        set(v) = prefs.edit().putBoolean("batchActive", v).apply()
+
+    var batchManual: Boolean
+        get() = prefs.getBoolean("batchManual", true)
+        set(v) = prefs.edit().putBoolean("batchManual", v).apply()
+
+    var heartbeat: Long
+        get() = prefs.getLong("heartbeat", 0)
+        set(v) = prefs.edit().putLong("heartbeat", v).apply()
+
+    var resumeCount: Int
+        get() = prefs.getInt("resumeCount", 0)
+        set(v) = prefs.edit().putInt("resumeCount", v).apply()
+
     /** Human readable result of the last batch, shown on the dashboard. */
     var lastRun: String
         get() = prefs.getString("lastRun", null) ?: ""

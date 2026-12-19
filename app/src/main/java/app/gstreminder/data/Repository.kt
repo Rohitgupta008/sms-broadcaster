@@ -51,8 +51,29 @@ class Repository(private val db: AppDb, val settings: Settings) {
         val cancelled: Int,
     )
 
-    /** What re-importing [parsed] into the active cycle would do. Null if it starts a new cycle. */
-    data class UpdatePlan(val pending: Int, val reminded: Int, val newOnes: Int, val removed: Int)
+    /** How a sheet for the same period as the current list is imported. */
+    enum class ImportMode {
+        /** Match dealers by GSTIN; filed ones leave the queue, pending ones go first. */
+        UPDATE,
+        /** Like UPDATE, and also queue another reminder for dealers already reminded who still haven't filed. */
+        NEW_ROUND,
+        /** Delete the current list (dealers and SMS history) and start fresh with this sheet. */
+        REPLACE,
+    }
+
+    /** What re-importing [parsed] into the active cycle would do. Null if there is no current list. */
+    data class UpdatePlan(
+        val pending: Int,
+        val reminded: Int,
+        val newOnes: Int,
+        val removed: Int,
+        /** Dealers in the current list, and how many of them are also in the new sheet. */
+        val currentTotal: Int,
+        val matching: Int,
+    ) {
+        /** Mostly different dealers: probably a new list rather than an updated one. */
+        val looksLikeDifferentList get() = currentTotal > 0 && matching * 2 < currentTotal
+    }
 
     private fun stillDue(p: ParsedDealer?) = p != null && p.pending != Pending.NONE && p.phone != null
 
@@ -69,6 +90,8 @@ class Repository(private val db: AppDb, val settings: Settings) {
                 stillDue(p) && existing[p.gstin].let { it == null || it.status == SmsStatus.NOT_NEEDED || it.status == SmsStatus.NO_MOBILE }
             },
             removed = existing.values.count { it.status == SmsStatus.QUEUED && !stillDue(incoming[it.gstin]) },
+            currentTotal = existing.size,
+            matching = existing.keys.count { it in incoming },
         )
     }
 
@@ -79,9 +102,14 @@ class Repository(private val db: AppDb, val settings: Settings) {
      *  - with [newRound], dealers already reminded who still have not filed are queued again.
      * Different period -> start a new cycle.
      */
-    suspend fun import(parsed: ParsedImport, period: String, fileName: String, newRound: Boolean): ImportResult = db.withTransaction {
+    suspend fun import(parsed: ParsedImport, period: String, fileName: String, mode: ImportMode): ImportResult = db.withTransaction {
         val now = System.currentTimeMillis()
-        val active = cycles.active()
+        var active = cycles.active()
+        if (active != null && mode == ImportMode.REPLACE) {
+            deleteCycle(active.id)
+            active = null
+        }
+        val newRound = mode == ImportMode.NEW_ROUND
         if (active != null && active.period.equals(period, ignoreCase = true)) {
             val existing = dealers.forCycle(active.id).associateBy { it.gstin }
             val incoming = parsed.dealers.associateBy { it.gstin }
@@ -231,6 +259,12 @@ class Repository(private val db: AppDb, val settings: Settings) {
                 again.map { it.copy(status = SmsStatus.QUEUED, carryOver = false, attempts = 0, lastError = null, updatedAt = now) }
         )
         RoundPlan(pending.size, again.size)
+    }
+
+    /** Removes a list with all its dealers and SMS history. Today's SMS usage is kept (it is per SIM, per day). */
+    suspend fun deleteCycle(cycleId: Long) = db.withTransaction {
+        dealers.deleteForCycle(cycleId)
+        cycles.delete(cycleId)
     }
 
     suspend fun retryAllFailed(cycleId: Long) {

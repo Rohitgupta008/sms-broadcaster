@@ -118,6 +118,9 @@ interface CycleDao {
     @Query("UPDATE cycle SET active = 0")
     suspend fun deactivateAll()
 
+    @Query("DELETE FROM cycle WHERE id = :id")
+    suspend fun delete(id: Long)
+
     @Query("UPDATE cycle SET active = CASE WHEN id = :id THEN 1 ELSE 0 END")
     suspend fun activate(id: Long)
 }
@@ -161,6 +164,9 @@ interface DealerDao {
 
     @Insert
     suspend fun insertAll(dealers: List<Dealer>)
+
+    @Query("DELETE FROM dealer WHERE cycleId = :cycleId")
+    suspend fun deleteForCycle(cycleId: Long)
 
     @Update
     suspend fun update(dealer: Dealer)

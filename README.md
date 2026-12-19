@@ -23,6 +23,11 @@ SMS limit (default 100) and carries the rest over to the next day automatically.
   before go to the **top of the queue** and those who filed are removed.
 - **Remind again without a new sheet**: *Remind all not filed again* (home screen or ⋮ menu) queues
   another reminder for everyone in the current list who hasn't filed; dealers still waiting go first.
+- **Replace or clear a list**: importing a sheet with mostly different dealers for the same month
+  suggests *Replace the current list*; ⋮ → *Clear current list* removes it at any time.
+- **Reliable background sending** (personal edition): sending runs with a "Sending…" notification so
+  the phone doesn't stop it; you get a notification when it stops, finishes or hits the daily limit,
+  and a watchdog restarts it if the phone kills it. Settings → *Background sending* → Allow.
 - **Dual SIM**: optionally use both SIM cards, each with its own daily limit (Settings → SIM cards).
   The app sends from the SIM with more SMS left; in one-tap mode it tells you which SIM to pick.
 - **Dealer page**: shows the message and history, with buttons to send or resend, call, mark as filed or edit the mobile number.

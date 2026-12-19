@@ -156,22 +156,31 @@ fun ImportScreen(vm: MainViewModel) {
         }
         val plan = p.plan
         if (p.isUpdateOfActive && plan != null) {
-            Section("Updating the current list") {
+            Section("You already have a list for ${p.period}") {
                 Text(
-                    "${plan.removed} dealer(s) filed since the last import and are removed from the queue. " +
-                        "${plan.pending} still-pending dealer(s) from before go to the top of the queue.",
+                    "Current list: ${plan.currentTotal} dealers. ${plan.matching} of them are also in this sheet.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                ChoiceRow(
-                    selected = !p.newRound, onClick = { vm.setNewRound(false) },
-                    title = "Update statuses only",
-                    detail = "Send to the ${plan.pending} pending + ${plan.newOnes} new dealer(s). " +
-                        "The ${plan.reminded} dealer(s) already reminded are not messaged again.",
+                if (plan.looksLikeDifferentList) Text(
+                    "This sheet has mostly different dealers – it looks like a new list, so \"Replace\" is selected.",
+                    style = MaterialTheme.typography.bodySmall, color = StatusColors.warn,
                 )
                 ChoiceRow(
-                    selected = p.newRound, onClick = { vm.setNewRound(true) },
-                    title = "New reminder round",
-                    detail = "Remind everyone still not filed: ${plan.pending} pending first, then " +
+                    selected = p.mode == Repository.ImportMode.REPLACE, onClick = { vm.setImportMode(Repository.ImportMode.REPLACE) },
+                    title = "Replace the current list",
+                    detail = "Deletes the ${plan.currentTotal} dealers now in the app (and their SMS history) and starts fresh " +
+                        "with this sheet: ${parsed.toRemind} to remind. Today's SMS count is kept.",
+                )
+                ChoiceRow(
+                    selected = p.mode == Repository.ImportMode.UPDATE, onClick = { vm.setImportMode(Repository.ImportMode.UPDATE) },
+                    title = "Update the current list",
+                    detail = "Same dealers, newer status: ${plan.removed} who filed leave the queue; the ${plan.pending} pending go first, " +
+                        "then ${plan.newOnes} new. The ${plan.reminded} already reminded are not messaged again.",
+                )
+                ChoiceRow(
+                    selected = p.mode == Repository.ImportMode.NEW_ROUND, onClick = { vm.setImportMode(Repository.ImportMode.NEW_ROUND) },
+                    title = "Update + new reminder round",
+                    detail = "As above, and remind everyone still not filed again: ${plan.pending} pending first, then " +
                         "${plan.reminded} already reminded and ${plan.newOnes} new – ${plan.pending + plan.reminded + plan.newOnes} in total.",
                 )
             }
@@ -193,7 +202,13 @@ fun ImportScreen(vm: MainViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(onClick = { vm.back() }, modifier = Modifier.weight(1f)) { Text("Cancel") }
             Button(onClick = vm::confirmImport, enabled = p.period.isNotBlank(), modifier = Modifier.weight(1f)) {
-                Text(if (p.isUpdateOfActive) "Update list" else "Import")
+                Text(
+                    when {
+                        !p.isUpdateOfActive -> "Import"
+                        p.mode == Repository.ImportMode.REPLACE -> "Replace list"
+                        else -> "Update list"
+                    }
+                )
             }
         }
     }
@@ -401,6 +416,20 @@ fun SettingsScreen(vm: MainViewModel) {
                     }
                 }
             }
+        }
+        if (mode == SendMode.AUTO) Section("Background sending") {
+            val unrestricted = app.gstreminder.work.Background.isUnrestricted(ctx)
+            Text(
+                if (unrestricted) "✓ Allowed to run in the background." else "⚠ Battery optimisation is on – the phone may stop sending.",
+                color = if (unrestricted) StatusColors.ok else StatusColors.warn,
+            )
+            if (!unrestricted) Button(onClick = { app.gstreminder.work.Background.requestUnrestricted(ctx) }) { Text("Allow running in background") }
+            Text(
+                "Some phones (Vivo, Oppo, Xiaomi, Realme) also have their own setting: Settings → Battery → " +
+                    "Background power consumption (or App battery management) → GST Reminder → Allow background activity. " +
+                    "If sending still stops, the app notifies you and restarts it automatically.",
+                style = MaterialTheme.typography.bodySmall, color = StatusColors.muted,
+            )
         }
         if (mode == SendMode.AUTO) Section("Automatic daily sending") {
             Row(verticalAlignment = Alignment.CenterVertically) {
