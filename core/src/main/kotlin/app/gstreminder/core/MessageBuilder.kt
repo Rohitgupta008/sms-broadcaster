@@ -23,10 +23,15 @@ object MessageBuilder {
         period: String,
         pending: Pending,
         sender: String,
+        /** 2 for the second reminder to the same dealer, etc. Repeats start with "Reminder N: ". */
+        reminderNumber: Int = 1,
     ): Message {
+        // A repeat must not be word-for-word the same SMS: operators often reject identical
+        // messages sent again from a personal SIM. It also tells the dealer this is a follow-up.
+        val prefix = if (reminderNumber > 1) "Reminder $reminderNumber: " else ""
         val returns = (if (pending == Pending.NONE) Pending.GST_RETURN else pending).label
         fun render(n: String) = SmsText.sanitize(
-            template
+            prefix + template
                 .replace("{name}", n)
                 .replace("{gstin}", gstin)
                 .replace("{period}", period)
