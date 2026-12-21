@@ -30,8 +30,9 @@ class Repository(private val db: AppDb, val settings: Settings) {
      * The SIM slot to count the next SMS against: the one with the most quota left that can still
      * take [segments] SMS parts today, or null when every SIM has reached its limit.
      */
-    suspend fun pickSlot(segments: Int): Int? =
+    suspend fun pickSlot(segments: Int, exclude: Set<Int> = emptySet()): Int? =
         settings.slots
+            .filter { it !in exclude }
             .map { it to settings.limitFor(it) - usedOn(it) }
             .filter { (_, left) -> left >= segments }
             .maxByOrNull { (_, left) -> left }
@@ -192,7 +193,9 @@ class Repository(private val db: AppDb, val settings: Settings) {
 
     suspend fun buildMessage(d: Dealer): MessageBuilder.Message {
         val period = cycles.get(d.cycleId)?.period ?: ""
-        return MessageBuilder.build(settings.template, d.name, d.gstin, period, d.pendingEnum, settings.sender)
+        return MessageBuilder.build(
+            settings.template, d.name, d.gstin, period, d.pendingEnum, settings.sender, reminderNumber = d.reminders + 1,
+        )
     }
 
     // ---------------------------------------------------------------- dealer actions
@@ -297,9 +300,9 @@ class Repository(private val db: AppDb, val settings: Settings) {
     // ---------------------------------------------------------------- send results
 
     /** Called by the sent-status broadcast for each SMS part. */
-    suspend fun onSent(id: Long, part: Int, parts: Int, resultCode: Int) {
+    suspend fun onSent(id: Long, part: Int, parts: Int, resultCode: Int, token: Long) {
         val d = dealers.get(id) ?: return
-        if (d.status != SmsStatus.SENDING) return
+        if (d.status != SmsStatus.SENDING || d.sentAt != token) return // report for an older SMS
         val now = System.currentTimeMillis()
         if (resultCode == Activity.RESULT_OK) {
             if (part == parts - 1) dealers.update(
@@ -319,8 +322,10 @@ class Repository(private val db: AppDb, val settings: Settings) {
     }
 
     /** Called by the delivery-report broadcast. [delivered] null = report not conclusive. */
-    suspend fun onDelivered(id: Long, delivered: Boolean?) {
+    suspend fun onDelivered(id: Long, delivered: Boolean?, token: Long) {
         val d = dealers.get(id) ?: return
+        // A late report from an earlier round must not mark a re-queued dealer as delivered/failed.
+        if (d.sentAt != token || d.status !in setOf(SmsStatus.SENDING, SmsStatus.SENT, SmsStatus.DELIVERED)) return
         val now = System.currentTimeMillis()
         when (delivered) {
             true -> dealers.update(d.copy(status = SmsStatus.DELIVERED, deliveredAt = now, lastError = null, updatedAt = now))

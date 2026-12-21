@@ -114,6 +114,20 @@ class MessageTest {
         assertTrue(m.text.contains("GSTR-1 & GSTR-3B"))
     }
 
+    @Test fun repeatRemindersAreNumberedAndStillFit() {
+        val first = MessageBuilder.build(
+            MessageBuilder.DEFAULT_TEMPLATE, "Delta Roadside Infra Developers Private Limited",
+            "23AAAAA0004A1Z4", "May-2026", Pending.GST_RETURN, MessageBuilder.DEFAULT_SENDER,
+        )
+        val second = MessageBuilder.build(
+            MessageBuilder.DEFAULT_TEMPLATE, "Delta Roadside Infra Developers Private Limited",
+            "23AAAAA0004A1Z4", "May-2026", Pending.GST_RETURN, MessageBuilder.DEFAULT_SENDER, reminderNumber = 2,
+        )
+        assertTrue(second.text.startsWith("Reminder 2: Dear "), second.text)
+        assertTrue(first.text != second.text)
+        assertEquals(1, second.info.segments, second.text)
+    }
+
     @Test fun unicodeIsSanitised() {
         val m = MessageBuilder.build("Dear {name} – pay ₹ late fee {sender}", "Café “Raj” ✨", "X", "P", Pending.GSTR1, "-Office")
         assertEquals("Dear Café \"Raj\" - pay Rs. late fee -Office", m.text)

@@ -84,8 +84,16 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         }
         var sent = 0
         var failed = 0
-        var consecutiveFailures = 0
         var stopReason: String? = null
+        // A SIM that fails 3 times in a row is rested for this run; the other SIM carries on.
+        val failuresInARow = HashMap<Int, Int>()
+        val restedSlots = HashSet<Int>()
+        var pauses = 0
+        var lastBeat = 0L
+        fun beat() {
+            val t = System.currentTimeMillis()
+            if (!singleSend && t - lastBeat > 15_000) { settings.heartbeat = t; lastBeat = t }
+        }
 
         while (true) {
             val dealer = if (onlyId >= 0) {
@@ -95,7 +103,34 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             if (dealer == null || dealer.phone == null) break
 
             val msg = repo.buildMessage(dealer)
-            val slot = repo.pickSlot(msg.info.segments)
+            var slot = repo.pickSlot(msg.info.segments, restedSlots)
+            if (slot == null && restedSlots.isNotEmpty() && repo.pickSlot(msg.info.segments) != null) {
+                val notSending = restedSlots.sorted().joinToString(" and ") { SmsSender.slotLabel(ctx, settings.sendSlot(it)) }
+                if (settings.slots.any { it !in restedSlots }) {
+                    // The working SIM reached its limit; the other one isn't sending: don't keep retrying it.
+                    stopReason = "the working SIM reached its daily limit, and $notSending is not sending SMS " +
+                        "(check its SMS pack / balance)"
+                    break
+                }
+                // Quota is left but every SIM keeps failing (operator throttling, no signal…):
+                // pause and try again instead of giving up.
+                if (singleSend || pauses >= MAX_PAUSES) {
+                    stopReason = "SMS keep failing on ${if (settings.dualSim) "both SIMs" else "the SIM"}. " +
+                        "Check signal, SIM balance and the operator's SMS limit, then tap Send now."
+                    break
+                }
+                pauses++
+                Notifier.alert(
+                    ctx, "Sending paused for ${PAUSE_MS / 60000} minutes",
+                    "SMS keep failing right now (sent $sent so far). Trying again automatically (pause $pauses/$MAX_PAUSES).",
+                    problem = true,
+                )
+                val until = System.currentTimeMillis() + PAUSE_MS
+                while (System.currentTimeMillis() < until) { beat(); delay(30_000) }
+                restedSlots.clear()
+                failuresInARow.clear()
+                slot = repo.pickSlot(msg.info.segments)
+            }
             if (slot == null) { stopReason = limitText; break }
             val subscriptionId = SmsSender.subscriptionForSlot(ctx, settings.sendSlot(slot))
             if (subscriptionId == null) { stopReason = "SIM ${slot + 1} not found. If you only have one SIM, set SIM ${slot + 1} limit to 0 in Settings."; break }
@@ -114,7 +149,7 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             if (foreground) runCatching { setForeground(Notifier.foregroundInfo(ctx, sent, dealer.name)) }
 
             try {
-                SmsSender.send(ctx, dealer.id, dealer.phone, msg.text, subscriptionId)
+                SmsSender.send(ctx, dealer.id, dealer.phone, msg.text, subscriptionId, token = now)
             } catch (e: Exception) {
                 repo.usage.add(repo.today(), slot, -msg.info.segments)
                 val d = repo.dealers.get(dealer.id)!!
@@ -125,20 +160,48 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             }
 
             // Wait for the phone to confirm (or reject) this SMS before sending the next one.
-            val outcome = awaitResult(repo, dealer.id)
+            // With two SIMs, a SIM whose SMS just hang (e.g. no SMS pack) is given up on quickly and
+            // the other SIM carries on; with one SIM we wait longer (an Android prompt may be open).
+            val otherSimUsable = settings.dualSim && repo.pickSlot(1, restedSlots + slot) != null
+            val outcome = awaitResult(
+                repo, dealer.id, dealer.name,
+                giveUpAfter = if (otherSimUsable) SIM_HANG_MS else LONG_WAIT_MS,
+                warn = !otherSimUsable,
+            ) { beat() }
             when {
-                outcome == null -> { stopReason = "no confirmation from phone. Check for an Android prompt."; break }
-                outcome.status == SmsStatus.SENT || outcome.status == SmsStatus.DELIVERED -> { sent++; consecutiveFailures = 0 }
+                outcome == null && otherSimUsable -> {
+                    restedSlots.add(slot)
+                    Notifier.alert(
+                        ctx, "${SmsSender.slotLabel(ctx, settings.sendSlot(slot))} is not sending SMS",
+                        "An SMS on this SIM was not sent within ${SIM_HANG_MS / 1000} seconds – check its SMS pack / balance " +
+                            "and signal. Continuing with the other SIM only. (Settings → SIM cards: set its limit to 0 to stop using it.)",
+                        problem = true,
+                    )
+                }
+                outcome == null -> {
+                    stopReason = "the phone did not confirm the SMS to ${dealer.name} for ${LONG_WAIT_MS / 60000} minutes. " +
+                        "Check for an Android prompt, then tap Send now."
+                    break
+                }
+                outcome.status == SmsStatus.SENT || outcome.status == SmsStatus.DELIVERED -> {
+                    sent++
+                    failuresInARow[slot] = 0
+                }
                 else -> {
                     failed++
-                    consecutiveFailures++
                     if (outcome.lastError?.startsWith(Repository.ERR_ANDROID_LIMIT) == true) {
                         stopReason = "Android asked for permission to send many SMS. Tap Allow (tick 'Always allow') and press Send again."
                         break
                     }
-                    if (consecutiveFailures >= 3) {
-                        stopReason = "3 failures in a row (${outcome.lastError}). Check signal / SIM balance / operator limit."
-                        break
+                    val inARow = (failuresInARow[slot] ?: 0) + 1
+                    failuresInARow[slot] = inARow
+                    if (inARow >= 3 && restedSlots.add(slot) && settings.dualSim) {
+                        Notifier.alert(
+                            ctx, "${SmsSender.slotLabel(ctx, settings.sendSlot(slot))} is not sending SMS",
+                            "3 SMS in a row failed on this SIM (${outcome.lastError}). Check its SMS pack / balance and signal. " +
+                                "Continuing with the other SIM only. (Settings → SIM cards: set its limit to 0 to stop using it.)",
+                            problem = true,
+                        )
                     }
                 }
             }
@@ -184,11 +247,34 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         }
     }
 
-    private suspend fun awaitResult(repo: Repository, id: Long): app.gstreminder.data.Dealer? {
-        val deadline = System.currentTimeMillis() + RESULT_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
+    /**
+     * Waits for the phone's sent/failed report. Slow confirmations are normal on some networks, so
+     * after [RESULT_TIMEOUT_MS] the user is told (an Android prompt may be waiting) and we keep
+     * waiting up to [LONG_WAIT_MS] before giving up.
+     */
+    private suspend fun awaitResult(
+        repo: Repository,
+        id: Long,
+        name: String,
+        giveUpAfter: Long,
+        warn: Boolean,
+        beat: () -> Unit,
+    ): app.gstreminder.data.Dealer? {
+        val started = System.currentTimeMillis()
+        var warned = false
+        while (System.currentTimeMillis() - started < giveUpAfter) {
             val d = repo.dealers.get(id) ?: return null
             if (d.status != SmsStatus.SENDING) return d
+            if (warn && !warned && System.currentTimeMillis() - started > RESULT_TIMEOUT_MS) {
+                warned = true
+                Notifier.alert(
+                    applicationContext, "Waiting for the phone",
+                    "The SMS to $name is not confirmed yet. If Android shows a prompt about sending many messages, " +
+                        "tick \"Always allow\" and tap Allow. Sending continues automatically.",
+                    problem = true,
+                )
+            }
+            beat()
             delay(500)
         }
         return null
@@ -201,6 +287,11 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         const val KEY_CURRENT = "current"
         private const val MAX_RUN_MS = 8 * 60 * 1000L
         private const val RESULT_TIMEOUT_MS = 45 * 1000L
+        private const val LONG_WAIT_MS = 10 * 60 * 1000L
+        /** Dual SIM: an SMS not confirmed within this time marks its SIM as not working for this run. */
+        private const val SIM_HANG_MS = 90 * 1000L
+        private const val PAUSE_MS = 5 * 60 * 1000L
+        private const val MAX_PAUSES = 2
         private val running = Mutex()
 
         const val WORK_SEND = "send"

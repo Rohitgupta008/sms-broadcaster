@@ -23,6 +23,8 @@ object SmsSender {
     const val EXTRA_ID = "id"
     const val EXTRA_PART = "part"
     const val EXTRA_PARTS = "parts"
+    /** Identifies one send attempt (the dealer's sentAt), so late reports from an older SMS are ignored. */
+    const val EXTRA_TOKEN = "token"
 
     fun hasPermission(context: Context) =
         ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
@@ -36,10 +38,11 @@ object SmsSender {
             if (subscriptionId >= 0) SmsManager.getSmsManagerForSubscriptionId(subscriptionId) else SmsManager.getDefault()
         }
 
-    private fun pending(context: Context, action: String, id: Long, part: Int, parts: Int): PendingIntent {
+    private fun pending(context: Context, action: String, id: Long, part: Int, parts: Int, token: Long): PendingIntent {
         val intent = Intent(action)
             .setClass(context, SmsResultReceiver::class.java)
-            .setData(Uri.parse("gstreminder://sms/$action/$id/$part"))
+            .setData(Uri.parse("gstreminder://sms/$action/$id/$part/$token"))
+            .putExtra(EXTRA_TOKEN, token)
             .putExtra(EXTRA_ID, id)
             .putExtra(EXTRA_PART, part)
             .putExtra(EXTRA_PARTS, parts)
@@ -49,21 +52,21 @@ object SmsSender {
     }
 
     /** Hands the SMS to the phone. Results arrive later in [SmsResultReceiver]. */
-    fun send(context: Context, dealerId: Long, phone: String, text: String, subscriptionId: Int) {
+    fun send(context: Context, dealerId: Long, phone: String, text: String, subscriptionId: Int, token: Long) {
         val sms = manager(context, subscriptionId)
         val parts = sms.divideMessage(text)
         val dest = "+91$phone"
         if (parts.size <= 1) {
             sms.sendTextMessage(
                 dest, null, text,
-                pending(context, ACTION_SENT, dealerId, 0, 1),
-                pending(context, ACTION_DELIVERED, dealerId, 0, 1),
+                pending(context, ACTION_SENT, dealerId, 0, 1, token),
+                pending(context, ACTION_DELIVERED, dealerId, 0, 1, token),
             )
         } else {
-            val sent = ArrayList((0 until parts.size).map { pending(context, ACTION_SENT, dealerId, it, parts.size) })
+            val sent = ArrayList((0 until parts.size).map { pending(context, ACTION_SENT, dealerId, it, parts.size, token) })
             // Delivery report only for the last part.
             val delivered = ArrayList((0 until parts.size).map {
-                if (it == parts.size - 1) pending(context, ACTION_DELIVERED, dealerId, it, parts.size) else null
+                if (it == parts.size - 1) pending(context, ACTION_DELIVERED, dealerId, it, parts.size, token) else null
             })
             sms.sendMultipartTextMessage(dest, null, parts, sent, delivered)
         }
@@ -113,13 +116,14 @@ class SmsResultReceiver : BroadcastReceiver() {
         val code = resultCode
         val part = intent.getIntExtra(SmsSender.EXTRA_PART, 0)
         val parts = intent.getIntExtra(SmsSender.EXTRA_PARTS, 1)
+        val token = intent.getLongExtra(SmsSender.EXTRA_TOKEN, 0L)
         val result = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val repo = context.repo
                 when (intent.action) {
-                    SmsSender.ACTION_SENT -> repo.onSent(id, part, parts, code)
-                    SmsSender.ACTION_DELIVERED -> repo.onDelivered(id, deliveryStatus(intent))
+                    SmsSender.ACTION_SENT -> repo.onSent(id, part, parts, code, token)
+                    SmsSender.ACTION_DELIVERED -> repo.onDelivered(id, deliveryStatus(intent), token)
                 }
             } finally {
                 result.finish()
